@@ -1,0 +1,5 @@
+pandas
+plotly
+kaleido
+smbus2
+RPi.bme280

@@ -1,300 +1,209 @@
-import GPIBPrologix
-import bme280
-import smbus2
-from requests import post
-import time
-from plotly.subplots import make_subplots
-import plotly.graph_objects as go
-import pandas as pd
-import os
-import shutil
+"""Adjust the INL correction of an Advantest R6581T against a reference DMM.
+
+New constants are written to the meter's RAM only. See readme.md for how to
+store them in EEPROM once you are happy with the verification sweep.
+
+Run from anywhere:  python3 Code/Hosei.py
+"""
 import csv
-basePath = os.getcwd()
-
-postprocjump = 0
-## Initialize GPIB adapter
-GPIB = GPIBPrologix.ResourceManager("/dev/ttyACM0")
-# Connect equipment
-inst2 = GPIB.open_resource(30) # 4805
-inst3 = GPIB.open_resource(22) # 3458A
-inst4 = GPIB.open_resource(16) # R6581T
-try:
-    os.remove("data_post.csv")
-except:
-    print('no datafile found to remove')
-try:
-    os.remove("data.csv")
-except:
-    print('no datafile found to remove')
-
-inst4.write("CAL:EXT:EEPROM:PROTECTION 1")
-for i in range(0,15):
-    print("CAL:INT:DCV:HOSEI {},{}".format(i,0))
-    inst4.write("CAL:INT:DCV:HOSEI {},{}".format(i,0))
-inst4.write("CAL:INT:DCV:HOSEI {},{}".format(15,1))
-
-# Initialize BME280 temperature/humidity sensor
-bus = smbus2.SMBus(1)
-## Configure equipment
-# BME280 temperature/humidity sensor
-calibration_params = bme280.load_calibration_params(bus, 0x76)
-# Datron 4805 Calibrator
-inst2.query("F0=")       #DCV
-inst2.query("R6=")       #10/100K Range
-inst2.write("G0=") #Local guard
-inst2.write("S0=") #Local sense
-inst2.query("M-11.5=")  #6.9mV Out, sanity check
-inst2.query("O1=")       #OutputON
-#Setup 3458A
-#inst3.write("PRESET NORM")
-inst3.write("MEM OFF")
-inst3.write("OFORMAT ASCII")
-inst3.write("END ALWAYS")
-inst3.write("TARM HOLD")
-inst3.write("TRIG AUTO")
-inst3.write("DCV 10")
-inst3.write("NRDGS 1,AUTO")
-inst3.write("NPLC 50")
-inst3.write("NDIG 9")
-inst3.write("AZERO OFF")
-# Advantest R6581T
-inst4.write(":BEEP:STAT OFF")
-inst4.write(":CONF:VOLT:DC")
-inst4.write(":SENS:VOLT:DC:RANG 10")
-inst4.write(":SENS:VOLT:DC:NPLC 50")
-inst4.write(":SENS:VOLT:DC:DIG MAX")
-inst4.write(":ZERO:AUTO OFF")
-# Measurement functions
-def readValue(instObj,handle):
-    out = ""
-    if handle == "3458A":
-        instObj.write("TARM SGL,1")
-        for i in range(10):
-            out = instObj.read()
-            if out:
-                break
-    elif handle == "6581T":
-        out = instObj.query("FETch?")
-    return out
-def setValue(instObj, inputVar):
-    instObj.query("M"+str(inputVar)+"=")
-    return inputVar
-def getEnvironment(instObj, i2cbus):
-    value = instObj.sample(i2cbus, 0x76, calibration_params)
-    return value
-#inst3.write("BEEP")
-print('3458A reading: ',readValue(inst3,"3458A"))
-#inst4.write("BEEP")
-print('R6581T reading: ',readValue(inst4,"6581T"))
-
-## Have gitpython pull in the repository
-import csv  
-import time
 import datetime
-import numpy as np
+import random
+import time
+from pathlib import Path
+
+import bme280
 import pandas as pd
-from math import sin
-## Create logfile
-with open(basePath+"/data.csv", 'a') as f:
-    writer = csv.writer(f)
-    writer.writerow(["DateTime","SetVolts","RefVolts","DutVolts","Env Pressure","Env Temperature", "Env Humidity"])
-print(basePath+"/data.csv")
+import smbus2
 
-sweep = np.append(np.linspace(-11.5,11.5,int(11.5/0.5*2)+1), np.linspace(-0.1,0,int(0.1/0.01)+1))
-#sweep = sorted(sweep)
-sweep = np.random.shuffle(sweep)
+import GPIBPrologix
+import inl
+from plot import save_plot
 
-cntr = 0
-d     = datetime.datetime.now()
-dlast = datetime.datetime.now()
-## Collect data
-time.sleep(3)
-for n in range(5):
-    time.sleep(10)
-    for x in sweep:
-        cntr = cntr + 1
+# ---------------------------------------------------------------- settings
+ADAPTER_PORT = "/dev/ttyACM0"
+SOURCE_ADDR = 30      # Datron 4805
+REF_ADDR = 22         # HP 3458A
+DUT_ADDR = 16         # Advantest R6581T
+BME280_BUS = 1
+BME280_ADDR = 0x76
+
+SWEEPS = 2            # sweeps averaged: less DMM noise, but more thermal drift
+READINGS = 3          # readings per set point
+SETTLE_S = 40         # wait after each change of the source
+NPLC = 100
+ZERO_FIRST = True     # False: measure on top of the constants now in the meter
+
+OUTPUT_DIR = Path(__file__).resolve().parent.parent / "runs"
+CSV_HEADER = ["DateTime", "SetVolts", "RefVolts", "DutVolts",
+              "Env Pressure", "Env Temperature", "Env Humidity"]
+
+
+# ------------------------------------------- instrument specific functions
+# Change these to use a different source or reference.
+
+def setup_source(source):
+    source.query("F0=")        # DCV
+    source.query("R6=")        # 10 V range
+    source.write("G0=")        # local guard
+    source.write("S0=")        # local sense
+    source.query("M-11.5=")    # initial level
+    source.query("O1=")        # output on
+
+
+def set_source(source, volts):
+    source.query(f"M{volts}=")
+    time.sleep(SETTLE_S)
+
+
+def source_off(source):
+    source.query("M0=")
+    source.query("O0=")
+
+
+def setup_reference(ref):
+    for command in ("MEM OFF", "OFORMAT ASCII", "END ALWAYS", "TARM HOLD",
+                    "TRIG AUTO", "DCV 10", "NRDGS 1,AUTO", f"NPLC {NPLC}",
+                    "NDIG 9", "AZERO ON"):
+        ref.write(command)
+
+
+def read_reference(ref):
+    ref.write("TARM SGL,1")
+    for _ in range(10):
+        reply = ref.read()
+        if reply:
+            return float(reply)
+    raise TimeoutError("No reading from the reference DMM")
+
+
+def setup_dut(dut):
+    for command in (":BEEP:STAT OFF", ":CONF:VOLT:DC",
+                    ":SENS:VOLT:DC:RANG 10", f":SENS:VOLT:DC:NPLC {NPLC}",
+                    ":SENS:VOLT:DC:DIG MAX", ":ZERO:AUTO ON"):
+        dut.write(command)
+
+
+def read_dut(dut):
+    return float(dut.query("FETch?"))
+
+
+# ------------------------------------------------------- DUT constants
+
+def read_hosei(dut):
+    return dut.query("CAL:INT:DCV:HOSEI?")
+
+
+def write_hosei(dut, values):
+    """Write H0..H15 to RAM and check that the meter took them."""
+    for i, value in enumerate(values):
+        print(f"CAL:INT:DCV:HOSEI {i},{value}")
+        dut.write(f"CAL:INT:DCV:HOSEI {i},{value}")
+    stored = inl.parse_hosei(read_hosei(dut))
+    bad = [i for i in range(16) if abs(stored[i] - values[i]) > 2e-8]
+    if bad:
+        raise RuntimeError(f"Read-back mismatch for H{bad}")
+
+
+# ------------------------------------------------------------- measuring
+
+def retry(action, attempts=3, wait=15):
+    for attempt in range(1, attempts + 1):
         try:
-            #Set volt and let accimatize
-            setPoint = setValue(inst2,round(x,5))
-            timebetween = (d-dlast) * (len(sweep)-cntr)
-            dlast = d
-            print(str(cntr)+'/'+str(len(sweep))+' Estimated Time Left: '+str(timebetween))
-            time.sleep(15)
-            for i in range(3):
-                try:
-                    #time.sleep(1)
-                    #Get DUT value
-                    readoutRef = readValue(inst3,"3458A")
-                    readoutDut = readValue(inst4,"6581T")
-                    #Get envirnmental values
-                    data = getEnvironment(bme280, bus)
-                    #Write to file
-                    d = datetime.datetime.now()
-                    dx = d - datetime.timedelta(microseconds=d.microsecond)
-                    fields=[dx.strftime("%d-%m-%y %H:%M:%S"),setPoint,float(readoutRef),float(readoutDut),round(data.pressure,2),round(data.temperature,2),round(data.humidity,2)]
-                    print(fields)
-                    with open(basePath+"/data.csv", 'a') as f:
-                        writer = csv.writer(f)
-                        writer.writerow(fields)
-                except Exception as e: 
-                    time.sleep(15)
-                    i = i-1
-        except Exception as e: 
-            print(e)
-            time.sleep(1)
+            return action()
+        except Exception as error:
+            print(f"Attempt {attempt}/{attempts} failed: {error}")
+            if attempt == attempts:
+                raise
+            time.sleep(wait)
 
-#  initialize the image to plot as correction goes
-fig = make_subplots(rows=3, cols=1)
 
-## Calculate high order polynomial
-df = pd.read_csv(basePath+"/data.csv")
-df = df.groupby(["SetVolts"], as_index=False).mean(numeric_only=True)
-tmpa = df.loc[df['SetVolts'] == 0]["RefVolts"].iloc[0]
-tmpb = df.loc[df['SetVolts'] == 0]["DutVolts"].iloc[0]
-#  compensate for offset error around 0 -> this is cal error instead of INL
-df["RefVolts"] = df["RefVolts"] - tmpa
-df["DutVolts"] = df["DutVolts"] - tmpb
-#df["OptVolts"] = df["OptVolts"] - df.loc[df['SetVolts'] == 0]["OptVolts"].iloc[0]
+def sweep(path, source, ref, dut, bus, env_params):
+    """Run SWEEPS randomised sweeps, log every reading, return the data."""
+    total = SWEEPS * len(inl.SWEEP_POINTS)
+    done = 0
+    start = time.monotonic()
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(CSV_HEADER)
+        for _ in range(SWEEPS):
+            # Random order, so thermal drift does not look like INL
+            for volts in random.sample(inl.SWEEP_POINTS, len(inl.SWEEP_POINTS)):
+                retry(lambda: set_source(source, volts))
+                for _ in range(READINGS):
+                    ref_v = retry(lambda: read_reference(ref))
+                    dut_v = retry(lambda: read_dut(dut))
+                    env = retry(lambda: bme280.sample(bus, BME280_ADDR, env_params))
+                    row = [datetime.datetime.now().isoformat(" ", "seconds"),
+                           volts, ref_v, dut_v, round(env.pressure, 2),
+                           round(env.temperature, 2), round(env.humidity, 2)]
+                    writer.writerow(row)
+                    f.flush()
+                    print(row)
+                done += 1
+                left = (time.monotonic() - start) / done * (total - done)
+                print(f"{done}/{total}, about "
+                      f"{datetime.timedelta(seconds=int(left))} left")
+    return pd.read_csv(path)
 
-#  get 1st order to 10V -> 10V gain error, this is cal error instead of INL, -10 could be due to INL.
-#  this is heavily dependant on cal procedure, say 7V is the reference calibration point
-alphaRef = df.loc[df['SetVolts'] == 10]["RefVolts"].iloc[0]/10
-alphaDut = df.loc[df['SetVolts'] == 10]["DutVolts"].iloc[0]/10
-#alphaOpt = df.loc[df['SetVolts'] == 10]["OptVolts"].iloc[0]/10
-#  remove 1st order to get the INL
-df["RefVolts"] = df["RefVolts"] - alphaRef*df['SetVolts']
-df["DutVolts"] = df["DutVolts"] - alphaDut*df['SetVolts']
-#df["OptVolts"] = df["OptVolts"] - alphaOpt*df['SetVolts']
-df["DutToRefVolts"] = df['DutVolts'] - df["RefVolts"]
-#  plot INL of calibrator
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["RefVolts"],mode='lines+markers',name='Original REF INL'),row=1, col=1)
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["DutVolts"],mode='lines+markers',name='Original DUT INL'),row=1, col=1)
-#fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["OptVolts"],mode='lines+markers',name='Original OPT INL'),row=1, col=1)
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["DutToRefVolts"],mode='lines+markers',name='Original DUT vs REF'),row=2, col=1)
-## Make plot and save
-fig.write_html('inl_evaluation_plots.html')
-fig.write_image('inl_evaluation_plots.png',width=720, height=1280)
 
-#  generate correction parameters
-#  default correction assumed unless minMaxEqual is set, this will equalize error above and under ideal correction
-#  folding the correction down and up to have a better fit, be sure that measurements were extremely stable to use this
-#  this block output is to be specifically tailored towards your application, currently R6581T INL adjustment against 3458A
-minMaxEqual = 0
-correctionfactors = [None] * 16
-if minMaxEqual:
-    # not implemented as of yet
-    print("not implemented")
-else:
-    # postive part of INL
-    correctionfactors[0]  = (df.loc[df['SetVolts'] ==     0]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==     2]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[1]  = (df.loc[df['SetVolts'] ==     2]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==     4]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[2]  = (df.loc[df['SetVolts'] ==     4]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==     6]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[3]  = (df.loc[df['SetVolts'] ==     6]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==     8]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[4]  = (df.loc[df['SetVolts'] ==     8]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==    10]["DutToRefVolts"].iloc[0])/2
-    # negative part of INL
-    minusRangeScaling = df.loc[df['SetVolts'] ==   -10]["DutToRefVolts"].iloc[0]/10
-    df["DutToRefVolts"] = df["DutToRefVolts"]-minusRangeScaling*-df["SetVolts"]
-    correctionfactors[5]  = (df.loc[df['SetVolts'] == -0.02]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==     0]["DutToRefVolts"].iloc[0])/0.02
-    correctionfactors[6]  = (df.loc[df['SetVolts'] == -0.04]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] == -0.02]["DutToRefVolts"].iloc[0])/0.02
-    correctionfactors[7]  = (df.loc[df['SetVolts'] == -0.06]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] == -0.04]["DutToRefVolts"].iloc[0])/0.02
-    correctionfactors[8]  = (df.loc[df['SetVolts'] == -0.08]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] == -0.06]["DutToRefVolts"].iloc[0])/0.02
-    correctionfactors[9]  = (df.loc[df['SetVolts'] ==  -0.1]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] == -0.08]["DutToRefVolts"].iloc[0])/0.02
-    correctionfactors[10] = (df.loc[df['SetVolts'] ==    -2]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==  -0.1]["DutToRefVolts"].iloc[0])/1.9
-    correctionfactors[11] = (df.loc[df['SetVolts'] ==    -4]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==    -2]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[12] = (df.loc[df['SetVolts'] ==    -6]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==    -4]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[13] = (df.loc[df['SetVolts'] ==    -8]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==    -6]["DutToRefVolts"].iloc[0])/2
-    correctionfactors[14] = (df.loc[df['SetVolts'] ==   -10]["DutToRefVolts"].iloc[0] - df.loc[df['SetVolts'] ==    -8]["DutToRefVolts"].iloc[0])/2
-    # negative 10v voltage reversal alpha error for faster measurements
-    correctionfactors[15] = 1+minusRangeScaling
+# ------------------------------------------------------------------ main
 
-## Read the HOSEI parameters and save the original constants
-inst4.write("CAL:EXT:EEPROM:PROTECTION 1")
-print(inst4.query("CAL:INT:DCV:HOSEI?"))
-tmp = inst4.query("CAL:INT:DCV:HOSEI?")
-tmp = tmp.replace(',',' ').split()[1::2]
-tmp = [float(i) for i in tmp[:-2]]
-correctionfactors = [tmp[i]+correctionfactors[i] for i in range(0,len(correctionfactors)-1)]
-with open(basePath+"/original_hosei.txt", 'a') as f:
-    f.write(inst4.query("CAL:INT:DCV:HOSEI?"))
-for i in range(0,len(correctionfactors)):
-    print("CAL:INT:DCV:HOSEI {},{}".format(i,correctionfactors[i]))
-    inst4.write("CAL:INT:DCV:HOSEI {},{}".format(i,correctionfactors[i]))
-with open(basePath+"/new_hosei.txt", 'a') as f:
-    f.write(inst4.query("CAL:INT:DCV:HOSEI?"))
-print(inst4.query("CAL:INT:DCV:HOSEI?"))
-inst4.write("CAL:EXT:EEPROM:PROTECTION 0")
+def main():
+    run_dir = OUTPUT_DIR / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True)
+    print(f"Logging to {run_dir}")
 
-## Create logfile
-with open(basePath+"/data_post.csv", 'a') as f:
-    writer = csv.writer(f)
-    writer.writerow(["DateTime","SetVolts","RefVolts","DutVolts","Env Pressure","Env Temperature", "Env Humidity"])
-print(basePath+"/data_post.csv")
+    gpib = GPIBPrologix.ResourceManager(ADAPTER_PORT)
+    source = gpib.open_resource(SOURCE_ADDR)
+    ref = gpib.open_resource(REF_ADDR)
+    dut = gpib.open_resource(DUT_ADDR)
+    bus = smbus2.SMBus(BME280_BUS)
+    env_params = bme280.load_calibration_params(bus, BME280_ADDR)
 
-sweep = np.append(np.linspace(-11.5,11.5,int(11.5/0.5*2)+1), np.linspace(-0.1,0,int(0.1/0.01)+1))
-#sweep = sorted(sweep)
-sweep = np.random.shuffle(sweep)
+    # Back up the constants before anything can change them
+    dut.write("CAL:EXT:EEPROM:PROTECTION 1")   # allows service commands
+    original_reply = read_hosei(dut)
+    original = inl.parse_hosei(original_reply)
+    (run_dir / "original_hosei.txt").write_text(original_reply)
 
-cntr = 0
-d     = datetime.datetime.now()
-dlast = datetime.datetime.now()
-## Collect data
-time.sleep(3)
-for n in range(5):
-    for x in sweep:
-        cntr = cntr + 1
+    adjusted = False
+    try:
+        setup_source(source)
+        setup_reference(ref)
+        setup_dut(dut)
+
+        if ZERO_FIRST:
+            write_hosei(dut, [0] * 15 + [1])
+        active = inl.parse_hosei(read_hosei(dut))
+
+        before = inl.analyse(sweep(run_dir / "data.csv",
+                                   source, ref, dut, bus, env_params))
+        save_plot(run_dir, before)
+
+        new = inl.combine(active, inl.coefficients(before["Diff"]))
+        write_hosei(dut, new)
+        adjusted = True
+        (run_dir / "new_hosei.txt").write_text(read_hosei(dut))
+
+        after = inl.analyse(sweep(run_dir / "data_post.csv",
+                                  source, ref, dut, bus, env_params))
+        save_plot(run_dir, before, after)
+
+        print(f"Largest DUT-REF difference: "
+              f"{before['Diff'].abs().max() * 1e6:.2f} uV before, "
+              f"{after['Diff'].abs().max() * 1e6:.2f} uV after")
+    finally:
         try:
-            #Set volt and let accimatize
-            setPoint = setValue(inst2,round(x,5))
-            timebetween = (d-dlast) * (len(sweep)-cntr)
-            dlast = d
-            print(str(cntr)+'/'+str(len(sweep))+' Estimated Time Left: '+str(timebetween))
-            time.sleep(10)
-            for i in range(3):
-                try:
-                    #Get DUT value
-                    readoutRef = readValue(inst3,"3458A")
-                    readoutDut = readValue(inst4,"6581T")
-                    #Get envirnmental values
-                    data = getEnvironment(bme280, bus)
-                    #Write to file
-                    d = datetime.datetime.now()
-                    dx = d - datetime.timedelta(microseconds=d.microsecond)
-                    fields=[dx.strftime("%d-%m-%y %H:%M:%S"),setPoint,float(readoutRef),float(readoutDut),round(data.pressure,2),round(data.temperature,2),round(data.humidity,2)]
-                    print(fields)
-                    with open(basePath+"/data_post.csv", 'a') as f:
-                        writer = csv.writer(f)
-                        writer.writerow(fields)
-                except Exception as e: 
-                    time.sleep(15)
-                    i = i-1
-        except Exception as e: 
-            print(e)
-            time.sleep(1)
+            if not adjusted:
+                print("Not adjusted, restoring the original constants")
+                write_hosei(dut, original)
+        finally:
+            dut.write("CAL:EXT:EEPROM:PROTECTION 0")
+            try:
+                source_off(source)
+            except Exception as error:
+                print(f"Could not switch the source off: {error}")
 
-# Calculate high order polynomial
-df = pd.read_csv(basePath+"/data_post.csv")
-df = df.groupby(["SetVolts"], as_index=False).mean(numeric_only=True)
 
-#  compensate for offset error around 0 -> this is cal error instead of INL
-df["RefVolts"] = df["RefVolts"] - df.loc[df['SetVolts'] == 0]["RefVolts"].iloc[0]
-df["DutVolts"] = df["DutVolts"] - df.loc[df['SetVolts'] == 0]["DutVolts"].iloc[0]
-#df["OptVolts"] = df["OptVolts"] - df.loc[df['SetVolts'] == 0]["OptVolts"].iloc[0]
-
-#  get 1st order to 10V -> 10V gain error, this is cal error instead of INL, -10 could be due to INL.
-#  this is heavily dependant on cal procedure, say 7V is the reference calibration point
-alphaRef = df.loc[df['SetVolts'] == 10]["RefVolts"].iloc[0]/10
-alphaDut = df.loc[df['SetVolts'] == 10]["DutVolts"].iloc[0]/10
-#alphaOpt = df.loc[df['SetVolts'] == 10]["OptVolts"].iloc[0]/10
-#  remove 1st order to get the INL
-df["RefVolts"] = df["RefVolts"] - alphaRef*df['SetVolts']
-df["DutVolts"] = df["DutVolts"] - alphaDut*df['SetVolts']
-#df["OptVolts"] = df["OptVolts"] - alphaOpt*df['SetVolts']
-df["DutToRefVolts"] = df['DutVolts'] - df["RefVolts"]
-#  plot INL of calibrator
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["RefVolts"],mode='lines+markers',name='Post REF INL'),row=3, col=1)
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["DutVolts"],mode='lines+markers',name='Post DUT INL'),row=3, col=1)
-#fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["OptVolts"],mode='lines+markers',name='Original OPT INL'),row=1, col=1)
-fig.add_trace(go.Scatter(x=df['SetVolts'], y=df["DutToRefVolts"],mode='lines+markers',name='Post DUT vs REF'),row=2, col=1)
-## Make plot and save
-fig.write_html('inl_evaluation_plots.html')
-fig.write_image('inl_evaluation_plots.png',width=720, height=1280)
+if __name__ == "__main__":
+    main()
