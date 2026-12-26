@@ -1,7 +1,7 @@
 # R6581T Adjustment Toolkit
+Transfer the linearity of a better multimeter to your Advantest R6581T.
 
 ⚠️ The latest release is untested after code cleanup. Please refer to tag v1.0 for a tested but buggier version. ⚠️
-Transfer the linearity of a better multimeter to your Advantest R6581T.
 
 The toolkit steps a DC voltage source through the 10 V range, reads the R6581T
 and a reference DMM at every point, computes new integral non-linearity (INL)
